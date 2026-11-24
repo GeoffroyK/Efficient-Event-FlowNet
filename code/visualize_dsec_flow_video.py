@@ -342,6 +342,7 @@ def load_fast_flow_runner(ckpt_path: str, device: torch.device):
             ms = (time.perf_counter() - t0) * 1000.0
             return out[0].float().clone(), ms
 
+    run.model = fused
     quant = f" INT{a.qat_bits}" if a.qat_bits else ""
     name = f"Spiking T={a.T}{quant} ({n_params / 1e3:.0f}k)"
     print(f"{ckpt_path}: {name}, val EPE {ck['val']['epe']:.4f}, spike rate {ck['val'].get('rate_avg', 0):.4f}", flush=True)
