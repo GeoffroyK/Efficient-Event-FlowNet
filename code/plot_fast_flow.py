@@ -18,7 +18,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from train_fast_flow import apply_qat, build_model, BINS
+from train_fast_flow import apply_qat, build_model, dataset_kwargs
 from dsec_optical.flow_cache import CachedFlowDataset, _FLOW_VAL_RECORDINGS
 from visualize_dsec_flow_video import events_to_rgb_uint8, flow_to_rgb_uint8, make_color_wheel_uint8
 
@@ -42,7 +42,7 @@ def main():
              f"val EPE {ck['val']['epe']:.3f}, spike rate {100 * ck['val'].get('rate_avg', 0):.1f}%")
     print(title, flush=True)
 
-    ds = CachedFlowDataset(_FLOW_VAL_RECORDINGS, bins=BINS)
+    ds = CachedFlowDataset(_FLOW_VAL_RECORDINGS, **dataset_kwargs(a))
     rows = []
     for r, seq in enumerate(ds.recordings):
         idx = [i for i, (rr, _) in enumerate(ds.items) if rr == r]
@@ -64,7 +64,7 @@ def main():
         masked[~mask] = 255
         gt_rgb = flow_to_rgb_uint8(flow, max_flow=vmax)
         gt_rgb[~mask] = 255
-        imgs = [events_to_rgb_uint8(vox), pred_rgb, masked, gt_rgb]
+        imgs = [events_to_rgb_uint8(vox, hist=ds.rep == "hist"), pred_rgb, masked, gt_rgb]
         for j, im in enumerate(imgs):
             axes[i, j].imshow(im)
         e = np.where(mask, epe, np.nan)

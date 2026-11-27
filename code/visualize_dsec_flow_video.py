@@ -77,11 +77,14 @@ def make_color_wheel_uint8(size: int = 56) -> np.ndarray:
     return rgb, mask
 
 
-def events_to_rgb_uint8(voxel_thw: np.ndarray, out_h: int = 480, out_w: int = 640) -> np.ndarray:
+def events_to_rgb_uint8(voxel_thw: np.ndarray, out_h: int = 480, out_w: int = 640, hist: bool = False) -> np.ndarray:
     """
     Render (T, H, W) event voxel grid into a dark-background ON/OFF RGB image (out_h, out_w, 3).
     Positive polarity -> Red/Coral, Negative polarity -> Cyan/Blue.
+    ``hist``: event histograms (ON, OFF counts of each time bin) instead of the voxel grid.
     """
+    if hist:
+        voxel_thw = np.concatenate([voxel_thw[0::2], -voxel_thw[1::2]])
     pos = np.maximum(voxel_thw, 0.0).sum(axis=0)
     neg = np.maximum(-voxel_thw, 0.0).sum(axis=0)
 
@@ -320,7 +323,7 @@ def load_fast_flow_runner(ckpt_path: str, device: torch.device):
             parametrize.remove_parametrizations(m, "weight", leave_parametrized=True)
     n_params = sum(p.numel() for p in model.parameters())
     fused = torch.compile(tff.fuse_for_inference(tff.inference_copy(model.to(device))).half(), dynamic=False)
-    x_static = torch.zeros(1, tff.BINS, tff.H, tff.W, device=device, dtype=torch.half)
+    x_static = torch.zeros(1, tff.in_bins(a), tff.H, tff.W, device=device, dtype=torch.half)
     with torch.inference_mode():
         s = torch.cuda.Stream()
         s.wait_stream(torch.cuda.current_stream())
@@ -342,7 +345,8 @@ def load_fast_flow_runner(ckpt_path: str, device: torch.device):
             ms = (time.perf_counter() - t0) * 1000.0
             return out[0].float().clone(), ms
 
-    run.model = fused
+    run.model = fused   # the graph reads the weights' GPU memory: keep them alive
+    run.args = a
     quant = f" INT{a.qat_bits}" if a.qat_bits else ""
     name = f"Spiking T={a.T}{quant} ({n_params / 1e3:.0f}k)"
     print(f"{ckpt_path}: {name}, val EPE {ck['val']['epe']:.4f}, spike rate {ck['val'].get('rate_avg', 0):.4f}", flush=True)
@@ -370,10 +374,11 @@ def main():
 
     if args.fast_ckpt:
         from dsec_optical.flow_cache import CachedFlowDataset
+        from train_fast_flow import dataset_kwargs
         assert device.type == "cuda" and len(args.val_seq) == 1, "--fast_ckpt: GPU and a single --val_seq"
         run_fast, model_name = load_fast_flow_runner(args.fast_ckpt, device)
         device_label = "GPU fused fp16 graph"
-        cached = CachedFlowDataset(args.val_seq)
+        cached = CachedFlowDataset(args.val_seq, **dataset_kwargs(run_fast.args))
     else:
         model_name = "SpikeFlowNet"
     val_config = OmegaConf.create({
@@ -466,7 +471,8 @@ def main():
             max_flow = max(float(np.percentile(gt_mag[valid_mask], 98)) if valid_mask.any() else 10.0, 2.0)
 
             # 1. Event Frame
-            ev_rgb = events_to_rgb_uint8(sample["event_volume_new"].numpy(), out_h=ph, out_w=pw)
+            hist = getattr(val_set, "rep", "voxel") == "hist"
+            ev_rgb = events_to_rgb_uint8(sample["event_volume_new"].numpy(), out_h=ph, out_w=pw, hist=hist)
             ev_bgr = cv2.cvtColor(ev_rgb, cv2.COLOR_RGB2BGR)
 
             # 2. Dense Predicted Flow (Unmasked - standard optical flow usage)
@@ -493,7 +499,8 @@ def main():
             p3 = cv2.resize(pred_mask_bgr, (disp_w, disp_h), interpolation=cv2.INTER_AREA)
             p4 = cv2.resize(gt_mask_bgr, (disp_w, disp_h), interpolation=cv2.INTER_AREA)
 
-            draw_panel_header(p1, f"1. Event Frame (T=15 Voxel, Frame {idx + 1}/{n_frames})", "ON (Red) / OFF (Cyan)")
+            draw_panel_header(p1, f"1. Event Frame ({'5-bin Histogram' if hist else 'T=15 Voxel'}, Frame {idx + 1}/{n_frames})",
+                              "ON (Red) / OFF (Cyan)")
             draw_panel_header(p2, f"2. {model_name} Inference (Dense 480x640)", f"Latency: {total_ms:.2f} ms")
             draw_panel_header(p3, f"3. {model_name} Inference (Masked to GT)", f"EPE: {frame_epe:.2f} px | 3PE: {frame_3pe:.1f}%")
             draw_panel_header(p4, "4. Ground Truth Optical Flow (Native 480x640)", f"Max scale: {max_flow:.1f} px")

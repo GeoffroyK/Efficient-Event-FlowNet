@@ -15,6 +15,7 @@ Archs:
                 numerically identical Triton SiLIF kernel unless --torch_neurons)
   fast          models/fast_spikeflownet.FastSpikeFlowNet (spiking encoder, ANN decoder)
   spiking       models/fast_spikeflownet.SpikingFastFlowNet (fully spiking, membrane readout)
+  lif           models/lif_flownet.LIFFlowNet (fully spiking, plain LIF, no full-resolution layer)
   idnet         ANN teacher for --teacher distillation only: IDNet id-4x (Wu et al., ICRA'24,
                 /home/geoffroyk/idnet), trained from scratch on the same 13 recordings
 
@@ -40,16 +41,20 @@ from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 from torch.utils.data import DataLoader, RandomSampler
 from spikingjelly.activation_based import quantize
 
-from dsec_optical.flow_cache import CachedFlowDataset, FlowSequenceDataset, FLOW_TRAIN_RECORDINGS, _FLOW_VAL_RECORDINGS
+from dsec_optical.flow_cache import (CachedFlowDataset, FlowSequenceDataset, GPUFlowLoader, FLOW_TRAIN_RECORDINGS,
+                                     _FLOW_VAL_RECORDINGS, flip_polarity)
 from dsec_optical.transformers import downsample_spatial_flow
 from linear_silif.qat import FakeQuantWeight
 from models.convsnn import ConvSiLIFLayer
 from models.fast_spikeflownet import FastSpikeFlowNet, SpikingFastFlowNet
+from models.lif_flownet import LIFFlowNet, Spike
 from models.spikeflownet import SpikeFlowNet
+from neurons.lif import LIFNode, lif_fwd_nhwc, lif_scan_torch
 from neurons.silif import SiLIFNode
 from silif_triton import SiLIFMultiStepTriton, SiLIFNodeTriton, silif_scan_torch
 
 BINS = 15
+HIST_BINS = 5       # --input hist: ON and OFF event counts in 5 time bins (10 channels, bin-major)
 H, W = 240, 320
 
 
@@ -98,11 +103,23 @@ class IDNetTeacher(nn.Module):
         return [self.net({"event_volume_new": x})["final_prediction"]]
 
 
+def in_bins(args):
+    """Input channels of a run: the 15 voxel bins, or 2 x 5 event-histogram channels (--input hist)."""
+    return 2 * HIST_BINS if getattr(args, "input", "voxel") == "hist" else BINS
+
+
+def dataset_kwargs(args):
+    """CachedFlowDataset arguments of a run's input: the voxel grid, or the event histograms (--input hist)."""
+    return dict(bins=HIST_BINS, rep="hist") if getattr(args, "input", "voxel") == "hist" else dict(bins=BINS)
+
+
 def build_model(args, arch=None, T=None, triton=True):
     arch, T = arch or args.arch, T or args.T
     if arch == "idnet":
         return IDNetTeacher()
-    assert BINS % T == 0, f"T={T} must divide the {BINS} cached bins"
+    hist = in_bins(args) != BINS
+    assert arch == "lif" or not hist, "--input hist: lif arch only"
+    assert (HIST_BINS if hist else BINS) % T == 0, f"T={T} must divide the {HIST_BINS if hist else BINS} cached time bins"
     if arch == "spikeflownet":
         return SpikeFlowNetT(T, triton=triton, channels=tuple(args.channels),
                              v_threshold=args.v_threshold, dropout=args.dropout)
@@ -110,6 +127,10 @@ def build_model(args, arch=None, T=None, triton=True):
         return SpikingFastFlowNet(T=T, bins_per_step=BINS // T, channels=tuple(args.channels),
                                   dec_channels=tuple(args.dec_channels), v_threshold=args.v_threshold,
                                   dropout=args.dropout, res_blocks=tuple(getattr(args, "res_blocks", None) or ()))
+    if arch == "lif":
+        return LIFFlowNet(T=T, bins_per_step=in_bins(args) // T, channels=tuple(args.channels),
+                          enc_blocks=tuple(args.enc_blocks), dec_blocks=tuple(args.dec_blocks),
+                          v_threshold=args.v_threshold, delay=args.delay, in_steps=args.in_steps)
     return FastSpikeFlowNet(T=T, bins_per_step=BINS // T, channels=tuple(args.channels),
                             dec_channels=tuple(args.dec_channels), v_threshold=args.v_threshold,
                             dropout=args.dropout, upsample=args.upsample)
@@ -133,14 +154,14 @@ def freeze_adaptation(model):
 # ---------------------------------------------------------------------------
 
 class SpikeMonitor:
-    """Hooks every firing SiLIF neuron; average rate = total spikes / total neuron-steps.
+    """Hooks every firing SiLIF / LIF neuron; average rate = total spikes / total neuron-steps.
     Also records the non-zero fraction of every (decoder) ReLU output, report-only."""
 
     def __init__(self, model):
         self.out, self.dens = {}, {}
         self.names, self.relu_names = [], []
         for name, m in model.named_modules():
-            if isinstance(m, SiLIFNode) and math.isfinite(m.v_threshold):
+            if isinstance(m, (SiLIFNode, LIFNode)) and math.isfinite(m.v_threshold):
                 self.names.append(name)
                 m.register_forward_hook(self._hook(name))
             elif isinstance(m, nn.ReLU):
@@ -197,6 +218,18 @@ def gt_support(ds, vflip, every=20, min_freq=0.005):
     ds.hflip, ds.vflip = flips
     m = m & m.flip(1)
     return m & m.flip(0) if vflip else m
+
+
+def averaged_flow(model, vox, hist=False):
+    """Flow averaged over h/v flips and polarity (8 forwards); hist: vox are event histograms."""
+    out = 0.0
+    for h in (False, True):
+        for v in (False, True):
+            dims = [d for d, on in ((-1, h), (-2, v)) if on]
+            sign = torch.tensor([-1.0 if h else 1.0, -1.0 if v else 1.0], device=vox.device).view(1, 2, 1, 1)
+            for x in (vox, flip_polarity(vox, hist)):
+                out = out + sign * model(x.flip(dims))[0].float().flip(dims)
+    return out / 8
 
 
 @torch.no_grad()
@@ -285,18 +318,50 @@ class InferSiLIF(nn.Module):
                           self.dt, self.a, self.b, *self.consts)
 
 
+@torch.library.custom_op("fastflow::lif_scan", mutates_args=())
+def lif_scan(x: torch.Tensor, alpha: torch.Tensor, T: int, v_threshold: float, delayed: int) -> torch.Tensor:
+    """Spikes of a LIF scan of channels_last currents (T*B, C, H, W) from the reset state, same layout; opaque to
+    torch.compile (one Triton kernel)."""
+    if not x.is_cuda:
+        return lif_scan_torch(x.unflatten(0, (T, -1)), alpha, v_threshold, delayed).flatten(0, 1)
+    return lif_fwd_nhwc(x, alpha, T, v_threshold, delayed)
+
+
+@lif_scan.register_fake
+def _(x, *args):
+    return torch.empty_like(x)
+
+
+class InferLIF(nn.Module):
+    """Stateless stand-in for a Spike layer of LIFFlowNet, channels_last."""
+
+    def __init__(self, spike):
+        super().__init__()
+        self.register_buffer("alpha", spike.lif.alpha.detach().clone())
+        self.consts = (spike.T, float(spike.lif.v_threshold), int(spike.lif.delayed))
+
+    def forward(self, u):
+        return lif_scan(u.contiguous(memory_format=torch.channels_last), self.alpha, *self.consts)
+
+
 def fuse_for_inference(m):
-    """Eval model, in place: BN folded into the bias-free conv before it, SiLIF -> InferSiLIF."""
+    """Eval model, in place: BN folded into the bias-free conv before it, (Si)LIF -> Infer(Si)LIF; LIFFlowNet: channels_last,
+    first conv of the T steps as one conv."""
     for mod in list(m.modules()):
         for name, child in mod.named_children():
             if isinstance(child, SiLIFNode):
                 setattr(mod, name, InferSiLIF(child))
+            elif isinstance(child, Spike):
+                setattr(mod, name, InferLIF(child))
         if isinstance(getattr(mod, "norm", None), nn.BatchNorm2d):          # spiking conv layers
             mod.conv, mod.norm = fuse_conv_bn_eval(mod.conv, mod.norm), nn.Identity()
         if isinstance(mod, nn.Sequential):                                 # decoder Conv-BN-ReLU
             for i in range(len(mod) - 1):
                 if isinstance(mod[i], nn.Conv2d) and isinstance(mod[i + 1], nn.BatchNorm2d):
                     mod[i], mod[i + 1] = fuse_conv_bn_eval(mod[i], mod[i + 1]), nn.Identity()
+    if isinstance(m, LIFFlowNet):
+        m.fuse_stem()
+        m.to(memory_format=torch.channels_last)
     return m
 
 
@@ -308,10 +373,10 @@ def inference_copy(model):
     return m
 
 
-def bench_latency(model, device, mode, iters=200, warmup=50):
+def bench_latency(model, device, mode, iters=200, warmup=50, bins=BINS):
     """Median batch-1 forward latency (ms) in inference mode, input already on GPU, synced per call."""
     m = inference_copy(model)
-    x = torch.randn(1, BINS, H, W, device=device)
+    x = torch.randn(1, bins, H, W, device=device)
     with torch.inference_mode():
         if mode == "fp16_fused_graph":
             x = x.half()
@@ -343,14 +408,14 @@ def bench_latency(model, device, mode, iters=200, warmup=50):
     return 1000 * statistics.median(times[warmup:])
 
 
-def bench_all(model, device, prefix):
+def bench_all(model, device, prefix, bins=BINS):
     out = {}
     modes = ["fp32", "fp16", "fp16_graph"]
     if all(isinstance(n, SiLIFNodeTriton) for n in model.modules() if isinstance(n, SiLIFNode)):
         modes.append("fp16_fused_graph")   # fused path runs the Triton scan
     for mode in modes:
         try:
-            out[f"{prefix}_{mode}_ms"] = bench_latency(model, device, mode)
+            out[f"{prefix}_{mode}_ms"] = bench_latency(model, device, mode, bins=bins)
         except Exception as e:  # report and keep going (e.g. capture unsupported)
             print(f"  latency {prefix} {mode}: failed ({type(e).__name__}: {e})", flush=True)
     for k, v in out.items():
@@ -395,18 +460,69 @@ def apply_qat(model, w_bits, a_bits):
 
 
 # ---------------------------------------------------------------------------
+# Optimizer
+# ---------------------------------------------------------------------------
+
+class MuonAdamW(torch.optim.Optimizer):
+    """Muon for the conv weights (Nesterov momentum, orthogonalised by 5 Newton-Schulz steps, rescaled to rms 0.2 * lr),
+    AdamW for the other parameters. Groups: muon (bool), weight_decay."""
+
+    def __init__(self, groups, lr, momentum=0.95, betas=(0.9, 0.999), eps=1e-8):
+        super().__init__(groups, dict(lr=lr, momentum=momentum, betas=betas, eps=eps, weight_decay=0.0, muon=False))
+
+    @staticmethod
+    def orthogonalise(g):
+        X = g.flatten(1).float()
+        t = X.shape[0] > X.shape[1]
+        X = X.T if t else X
+        X = X / (X.norm() + 1e-7)
+        for _ in range(5):
+            A = X @ X.T
+            X = 3.4445 * X + (-4.7750 * A + 2.0315 * A @ A) @ X
+        X = X.T if t else X
+        return (X * max(X.shape) ** 0.5).reshape(g.shape)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        for gr in self.param_groups:
+            for p in gr["params"]:
+                if p.grad is None:
+                    continue
+                st = self.state[p]
+                if gr["muon"]:
+                    if not st:
+                        st["m"] = torch.zeros_like(p)
+                    st["m"].mul_(gr["momentum"]).add_(p.grad)
+                    u = self.orthogonalise(p.grad + gr["momentum"] * st["m"])
+                    p.mul_(1 - gr["lr"] * gr["weight_decay"]).add_(u, alpha=-0.2 * gr["lr"])
+                else:
+                    if not st:
+                        st["t"], st["m"], st["v"] = 0, torch.zeros_like(p), torch.zeros_like(p)
+                    st["t"] += 1
+                    b1, b2 = gr["betas"]
+                    st["m"].lerp_(p.grad, 1 - b1)
+                    st["v"].mul_(b2).addcmul_(p.grad, p.grad, value=1 - b2)
+                    m, v = st["m"] / (1 - b1 ** st["t"]), st["v"] / (1 - b2 ** st["t"])
+                    p.mul_(1 - gr["lr"] * gr["weight_decay"]).addcdiv_(m, v.sqrt().add_(gr["eps"]), value=-gr["lr"])
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arch", choices=["spikeflownet", "fast", "spiking", "idnet"], default="fast")
+    ap.add_argument("--arch", choices=["spikeflownet", "fast", "spiking", "lif", "idnet"], default="fast")
     ap.add_argument("--T", type=int, default=5, help="SNN timesteps (must divide 15)")
     ap.add_argument("--channels", nargs="+", type=int, default=[32, 64, 128])
     ap.add_argument("--dec_channels", nargs="+", type=int, default=[32, 32, 64])
     ap.add_argument("--upsample", choices=["convex", "bilinear"], default="convex")
     ap.add_argument("--res_blocks", nargs="+", type=int, default=None,
                     help="spiking arch: residual spiking blocks after each encoder level")
+    ap.add_argument("--enc_blocks", nargs="+", type=int, default=[0, 1, 1, 1], help="lif arch: residual blocks per encoder level")
+    ap.add_argument("--dec_blocks", nargs="+", type=int, default=[1, 1, 1], help="lif arch: residual blocks per decoder level")
+    ap.add_argument("--delay", type=float, default=0.25, help="lif arch: fraction of channels delayed by one step")
+    ap.add_argument("--in_steps", type=int, default=5, help="lif arch: each step receives the bins of the last n steps")
     ap.add_argument("--neuron", choices=["silif", "lif"], default="silif",
                     help="lif: SiLIF adaptation (a, b) frozen at 0 -> LIF with learned per-channel leak")
     ap.add_argument("--v_threshold", type=float, default=0.5)
@@ -416,10 +532,15 @@ def main():
     ap.add_argument("--batch_size", type=int, default=16)
     ap.add_argument("--lr", type=float, default=5e-4)
     ap.add_argument("--weight_decay", type=float, default=1e-4)
+    ap.add_argument("--opt", choices=["adamw", "muon"], default="adamw", help="muon: Muon for the conv weights, AdamW for the rest")
+    ap.add_argument("--input", choices=["voxel", "hist"], default="voxel",
+                    help="hist (lif arch): event histograms, ON and OFF counts in 5 time bins, instead of the 15-bin voxel grid "
+                         "(cache: python -m dsec_optical.flow_cache --rep hist --bins 5)")
     ap.add_argument("--warmup_epochs", type=float, default=1.0)
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--vflip", action="store_true", help="also random vertical flips (hflip is always on)")
     ap.add_argument("--strong_aug", action="store_true", help="also polarity swap, event gain, zoom-in (flow_cache)")
+    ap.add_argument("--gpu_data", action="store_true", help="whole dataset on the GPU (~31 GB), augmented there")
     ap.add_argument("--carry", type=int, default=0,
                     help="K > 0 (spiking arch): SNN state carried across K consecutive windows in training "
                          "(BPTT through all K; --batch_size = sequences), streaming val (state reset at gaps)")
@@ -427,6 +548,8 @@ def main():
     ap.add_argument("--num_workers", type=int, default=8)
     ap.add_argument("--seed", type=int, default=3407)
     ap.add_argument("--teacher", default=None, help="checkpoint of a trained teacher (e.g. --arch idnet) to distil from")
+    ap.add_argument("--teacher_avg", action="store_true",
+                    help="(--gpu_data) teacher flow computed once, averaged over flips and polarity (8 forwards)")
     ap.add_argument("--distill_weight", type=float, default=0.5,
                     help="loss += w * multiscale EPE to the teacher flow on the pixels with events, "
                          "without GT, inside the GT support (with --teacher)")
@@ -469,6 +592,7 @@ def main():
     teacher = None
     if args.teacher:
         tc = torch.load(args.teacher, map_location=device, weights_only=False)
+        assert tc["args"].get("input", "voxel") == args.input, "teacher and student need the same --input"
         teacher = build_model(SimpleNamespace(**tc["args"])).to(device).eval().requires_grad_(False)
         teacher.load_state_dict(tc["model"])
         print(f"Teacher {args.teacher} ({tc['args']['arch']}, val EPE {tc['val']['epe']:.4f}), "
@@ -486,9 +610,10 @@ def main():
                 latency.update(bench_all(SpikeFlowNetT(T).to(device), device, f"ref_spikeflownet_T{T}_triton"))
                 latency.update(bench_all(build_model(args, "fast", T).to(device), device, f"ref_fast_T{T}"))
 
-    train_set = CachedFlowDataset(FLOW_TRAIN_RECORDINGS, bins=BINS, hflip=True, vflip=args.vflip,
+    data = dataset_kwargs(args)
+    train_set = CachedFlowDataset(FLOW_TRAIN_RECORDINGS, **data, hflip=True, vflip=args.vflip,
                                   strong_aug=args.strong_aug)
-    val_set = CachedFlowDataset(_FLOW_VAL_RECORDINGS, bins=BINS)
+    val_set = CachedFlowDataset(_FLOW_VAL_RECORDINGS, **data)
     kw = dict(num_workers=args.num_workers, pin_memory=True, persistent_workers=args.num_workers > 0,
               prefetch_factor=4 if args.num_workers > 0 else None)
     if args.carry:
@@ -499,11 +624,20 @@ def main():
                                   sampler=RandomSampler(seq_set, num_samples=len(seq_set) // args.carry), **kw)
         val_loader = DataLoader(val_set, batch_size=1, shuffle=False, **kw)
         print(f"Carried state: {len(seq_set)} sequences of {args.carry} windows, streaming val", flush=True)
+    elif args.gpu_data:
+        train_loader = GPUFlowLoader(train_set, args.batch_size, device, train=True, workers=args.num_workers)
+        val_loader = GPUFlowLoader(val_set, args.batch_size, device, train=False, workers=args.num_workers)
     else:
         train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True, drop_last=True, **kw)
         val_loader = DataLoader(val_set, batch_size=args.batch_size, shuffle=False, **kw)
     stream = bool(args.carry)
     print(f"Train {len(train_set)} samples ({len(train_loader)} it/epoch) | val {len(val_set)}", flush=True)
+    if teacher is not None and args.teacher_avg:
+        support = gt_support(train_set, False).to(device)
+        with torch.autocast(device.type, dtype=torch.float16, enabled=args.amp and device.type == "cuda"):
+            train_loader.set_teacher(lambda v: averaged_flow(teacher, v, args.input == "hist"), support)
+        print(f"Teacher flow (mean of 8 forwards) on {100 * train_loader.kd_mask.float().mean():.1f}% of the pixels", flush=True)
+        teacher = None
     if teacher is not None:
         kd_support = gt_support(train_set, args.vflip).to(device)
         print(f"Distillation support: {100 * kd_support.float().mean():.1f}% of the pixels", flush=True)
@@ -511,8 +645,12 @@ def main():
     decay, no_decay = [], []
     for n, p in model.named_parameters():
         (decay if p.dim() == 4 else no_decay).append(p)   # conv weights only
-    opt = torch.optim.AdamW([{"params": decay, "weight_decay": args.weight_decay},
-                             {"params": no_decay, "weight_decay": 0.0}], lr=args.lr)
+    if args.opt == "muon":
+        opt = MuonAdamW([{"params": decay, "weight_decay": args.weight_decay, "muon": True},
+                         {"params": no_decay}], lr=args.lr)
+    else:
+        opt = torch.optim.AdamW([{"params": decay, "weight_decay": args.weight_decay},
+                                 {"params": no_decay, "weight_decay": 0.0}], lr=args.lr)
     steps = args.epochs * (args.max_batches or len(train_loader))
     warm = int(args.warmup_epochs * (args.max_batches or len(train_loader)))
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / max(warm, 1)) * 0.5 * (1 + math.cos(math.pi * min(s, steps) / steps)))
@@ -523,7 +661,7 @@ def main():
     mlflow.set_experiment("DSEC_FastSpikeFlow")
     with mlflow.start_run(run_name=args.run_name):
         mlflow.log_params({**{k: (str(v) if isinstance(v, list) else v) for k, v in vars(args).items()},
-                           "n_params": n_params, "bins": BINS, "input_res": f"{H}x{W}", "eval_res": "480x640",
+                           "n_params": n_params, "bins": in_bins(args), "input_res": f"{H}x{W}", "eval_res": "480x640",
                            "train_recordings": len(FLOW_TRAIN_RECORDINGS), "val_recordings": str(_FLOW_VAL_RECORDINGS),
                            "slurm_job": job})
         if latency:
@@ -540,6 +678,8 @@ def main():
                 vox = vox.to(device, non_blocking=True)
                 flow = flow.to(device, non_blocking=True)
                 mask = mask.to(device, non_blocking=True)
+                if args.teacher_avg:
+                    flow, kd_flow, mask, kd_mask = flow[:, :2], flow[:, 2:], mask[:, :1], mask[:, 1:]
                 with torch.autocast(device.type, dtype=torch.float16, enabled=args.amp and device.type == "cuda"):
                     windows = range(vox.shape[1]) if args.carry else [None]   # (B, K, ...) with --carry
                     if args.carry:
@@ -552,6 +692,9 @@ def main():
                         rate = rate + monitor.average() / len(windows)
                     loss = l_flow + args.rate_penalty * rate
                     l_kd = torch.zeros((), device=device)
+                    if args.teacher_avg:
+                        l_kd = multiscale_epe(preds, kd_flow, kd_mask)
+                        loss = loss + args.distill_weight * l_kd
                     if teacher is not None:
                         with torch.no_grad():
                             t = teacher(vox)[0].float()
@@ -603,7 +746,7 @@ def main():
                 mlflow.log_metric("final_fused_epe", fused_epe)
                 print(f"Final fused fp16 (BN folded + compiled, the timed path): EPE {fused_epe:.4f}", flush=True)
                 print("Latency (trained model):", flush=True)
-            mlflow.log_metrics(bench_all(model, device, "latency"))
+            mlflow.log_metrics(bench_all(model, device, "latency", in_bins(args)))
         mlflow.log_artifact(ckpt)
 
 
